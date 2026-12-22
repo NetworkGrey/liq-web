@@ -1426,7 +1426,12 @@ def resolve_spend_routing(user_spec: dict, kb: dict) -> dict:
                 "return_type": best_free["return_type"],
                 "return_rate": best_free["value"],
                 "estimated_monthly_return": estimate,
-                "notes": f"Free to join. {notes}".strip(),
+                # The live page shows the notes but not the option's rand value.
+                "notes": " ".join(filter(None, [
+                    f"Free to join, up to R{estimate:,.2f} a month if you spend all of this there."
+                    if estimate is not None else "Free to join.",
+                    notes,
+                ])),
             }
 
         if best_held is None:
