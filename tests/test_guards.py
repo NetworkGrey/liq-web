@@ -2,7 +2,7 @@ from datetime import datetime
 
 import pytest
 
-from liq_guards import DailyLimiter, InvalidSpec, SAST, check_narration, clean_user_spec, plain_summary, public_note
+from liq_guards import DailyLimiter, InvalidSpec, SAST, NOTHING_LEFT, clean_user_spec, plain_summary, public_note, safe_reply
 
 TIERS = {"ABSA Rewards": ["Tier 1", "Tier 5"], "Clicks ClubCard": []}
 CATEGORIES = {"groceries", "health_beauty"}
@@ -55,23 +55,38 @@ def test_held_names_become_canonical_and_free_text_is_dropped():
     assert held == [{"name": "ABSA Rewards", "tier": "Tier 5"}, {"name": "Clicks ClubCard", "tier": None}]
 
 
-def test_faithful_narration_passes():
-    reply = "Use **Clicks ClubCard** for R16 a month (2%). **Better Rewards** could give R80.00 at 10% on R800."
-    assert check_narration(reply, ROUTING, ["ABSA Rewards"]) == []
+KB = "Clicks ClubCard earns 2% cashback. Better Rewards gives 10% off, capped at R850/month."
 
 
-@pytest.mark.parametrize("reply", [
-    "In total that is R96 a month.",          # added up
-    "Net of the fee you keep R1,215.",        # made up
-    "You earn 40% there.",                    # not the engine's rate
-    "Consider absa rewards for more.",        # product not held
+@pytest.mark.parametrize("said, reply", [
+    ("Spending about R600 at Clicks", "**Clicks ClubCard** gives 2%, so R12 back."),
+    ("about 600 rand at Clicks", "R12.00 back at 2%."),
+    ("I spend R1 200 a month", "That is R24 on R1,200."),
+    ("Is Better Rewards worth it?", "It gives 10% off, up to R850 a month."),
 ])
-def test_invented_figures_and_products_are_caught(reply):
-    assert check_narration(reply, ROUTING, ["ABSA Rewards"])
+def test_traceable_answers_are_untouched(said, reply):
+    assert safe_reply(reply, said, KB) == (reply, [])
 
 
-def test_fallback_summary_passes_its_own_check():
-    assert check_narration(plain_summary(ROUTING), ROUTING, ["ABSA Rewards"]) == []
+@pytest.mark.parametrize("bad", [
+    "The user is asking about joining, a Mode 3 query.",  # working shown
+    "That is R144 a year.",                               # annualised
+    "The cap bites at about R8,500 of spend.",            # worked backwards
+    "Another card gives 40% there.",                      # rate not in the KB
+])
+def test_untraceable_sentence_is_removed_and_the_rest_kept(bad):
+    reply, removed = safe_reply(f"{bad} Use **Clicks ClubCard** for R12.", "R600 at Clicks", KB)
+    assert reply == "Use **Clicks ClubCard** for R12." and removed == [bad]
+
+
+def test_reply_with_nothing_traceable_becomes_an_honest_no():
+    assert safe_reply("You get R999.", "R600", KB)[0] == NOTHING_LEFT
+
+
+def test_plain_summary_says_only_what_the_engine_found():
+    text = plain_summary(ROUTING)
+    assert "**Health and beauty:** use **Clicks ClubCard**, about R16.00 a month." in text
+    assert "**Dis-Chem Better Rewards**, up to R80.00" in text
 
 
 def test_public_note_keeps_member_facts_and_discloses_disputes():

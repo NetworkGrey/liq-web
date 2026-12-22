@@ -1,0 +1,5 @@
+/* LoyaltyIQ, 22 Dec 2026. Paste at the very end of Additional CSS. */
+.moment-cta, .primary-btn { color: #0f172a; }
+body.page-id-6 button[id$="-btn"] { color: #0f172a; }
+.stats { grid-template-columns: repeat(2, 1fr); }
+@media (max-width: 860px) { .stats { grid-template-columns: 1fr; } }

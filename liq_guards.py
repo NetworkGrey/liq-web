@@ -4,7 +4,8 @@ Deterministic guards around the LIQ engine. No LLM calls, no Flask, no I/O.
   - clean_user_spec():  validates request input before it reaches the engine
                         or the system prompt
   - public_note():      strips internal sourcing commentary from KB notes
-  - check_narration():  rejects narration holding figures the engine never made
+  - plain_summary():    puts a Spend Check result into words
+  - safe_reply():       removes untraceable figures from Ask and Should I Join
   - DailyLimiter:       per-session, per-IP and service-wide daily limits
 """
 
@@ -118,9 +119,10 @@ def public_note(note: str | None) -> str:
     return " ".join(kept)
 
 
-# ─── Narration ────────────────────────────────────────────────────────────────
+# ─── Answers ────────────────────────────────────────────────────────────────
 
 _RAND = re.compile(r"\bR\s?(\d[\d,\u00a0 ]*(?:\.\d+)?)")
+_NUMBER = re.compile(r"\d[\d,]*(?:\.\d+)?")
 _PERCENT = re.compile(r"(\d+(?:\.\d+)?)\s?%")
 
 
@@ -133,56 +135,77 @@ def _amounts(pattern, text: str) -> set[float]:
     return found
 
 
-def _engine_figures(routing: dict) -> tuple[set[float], set[float]]:
-    """Every rand and percent figure the narration is allowed to repeat."""
-    rands, percents = set(), set()
-    for entry in routing.get("categories", {}).values():
-        for item in (entry, entry.get("alternative") or {}):
-            for key in ("monthly_spend", "estimated_monthly_return"):
-                if item.get(key) is not None:
-                    rands.add(round(float(item[key]), 2))
-            if item.get("return_rate") is not None:
-                target = percents if item.get("return_type") == "percent" else rands
-                target.add(round(float(item["return_rate"]), 2))
-            rands |= _amounts(_RAND, item.get("notes") or "")
-            percents |= _amounts(_PERCENT, item.get("notes") or "")
-    for labels in routing.get("uncategorised_kb_matches", {}).values():
-        percents |= _amounts(_PERCENT, " ".join(labels))
-    # A figure may be narrated to the nearest rand.
-    return rands | {float(round(r)) for r in rands}, percents
+_THINKING = re.compile(
+    r"\bmode [123]\b|\bthe user(?:'s|’s)?\b|\bthis is a \w+ query\b|\bi (?:should|need to|will) (?:note|check|treat|answer)\b",
+    re.IGNORECASE,
+)
+
+NOTHING_LEFT = (
+    "LoyaltyIQ can't give a reliable answer to that from its current data. "
+    "Check the programme's website for the exact rate."
+)
 
 
-def check_narration(reply: str, routing: dict, forbidden_names: list[str]) -> list[str]:
+def safe_reply(reply: str, said: str, kb_text: str) -> tuple[str, list[str]]:
     """
-    Returns the reasons a Spend Check narration can't be shown, or []. The
-    caller replaces a rejected narration with plain_summary(). It does not
-    edit it: a wrong figure's wording varies too much to splice out safely.
+    Checks an Ask or Should I Join answer sentence by sentence. Returns the
+    reply with failing sentences removed, and what was removed.
+
+    A sentence is removed if it shows the model's own working, or holds a
+    figure that can't be traced. A percentage must be in the KB text or the
+    user's words. A rand amount must be too, or must equal an amount the user
+    gave times a KB percentage, which is recalculated here.
     """
-    rands, percents = _engine_figures(routing)
-    problems = [f"R{a:g} not in engine output" for a in _amounts(_RAND, reply) - rands]
-    problems += [f"{p:g}% not in engine output" for p in _amounts(_PERCENT, reply) - percents]
-    for name in forbidden_names:
-        if re.search(rf"(?<!\w){re.escape(name)}(?!\w)", reply, re.IGNORECASE):
-            problems.append(f"names a product the user doesn't hold: {name}")
-    return problems
+    # People write "600 rand" and "R600", so any number they typed counts.
+    said_rands = _amounts(_RAND, said) | _amounts(_NUMBER, said)
+    kb_percents = _amounts(_PERCENT, kb_text)
+    products = {round(a * p / 100, 2) for a in said_rands for p in kb_percents}
+    rands = said_rands | _amounts(_RAND, kb_text) | products | {float(round(r)) for r in products}
+    percents = kb_percents | _amounts(_PERCENT, said)
+
+    removed = []
+
+    def keep(sentence: str) -> bool:
+        ok = (
+            not _THINKING.search(sentence)
+            and _amounts(_RAND, sentence) <= rands
+            and _amounts(_PERCENT, sentence) <= percents
+        )
+        if not ok:
+            removed.append(sentence.strip())
+        return ok
+
+    lines = []
+    for line in reply.split("\n"):
+        kept = "".join(part for part in re.split(r"(?<=[.!?])(?=\s+[A-Z*\"'])", line) if keep(part))
+        if kept.strip() or not line.strip():
+            lines.append(kept)
+    text = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+    return (text if re.search(r"\w", text) else NOTHING_LEFT), removed
+
+
+# "Better Rewards" alone doesn't say whose programme it is.
+DISPLAY_NAMES = {"Better Rewards": "Dis-Chem Better Rewards"}
+CATEGORY_LABELS = {"health_beauty": "Health and beauty", "travel": "SAA-operated flights"}
 
 
 def plain_summary(routing: dict) -> str:
-    """Narration built from the engine output alone, no LLM."""
+    """The Spend Check answer in words, built from the engine output alone."""
+    name = lambda programme: DISPLAY_NAMES.get(programme, programme)
     lines = []
     for category, entry in routing.get("categories", {}).items():
-        label = category.replace("_", " ").replace("health beauty", "health and beauty").capitalize()
+        label = CATEGORY_LABELS.get(category, category.replace("_", " ").capitalize())
         if entry.get("best_programme"):
             amount = entry.get("estimated_monthly_return")
             value = f", about R{amount:,.2f} a month" if amount is not None else ""
-            lines.append(f"- **{label}:** use **{entry['best_programme']}**{value}.")
+            lines.append(f"- **{label}:** use **{name(entry['best_programme'])}**{value}.")
         else:
             lines.append(f"- **{label}:** {entry.get('notes') or 'no rate LIQ can price.'}")
             continue  # an empty row's note already names the free option
         option = entry.get("alternative")
         if option and option.get("estimated_monthly_return") is not None:
             lines.append(
-                f"  Free to join: **{option['programme']}**, up to "
+                f"  Free to join: **{name(option['programme'])}**, up to "
                 f"R{option['estimated_monthly_return']:,.2f} a month."
             )
     lines.append("")

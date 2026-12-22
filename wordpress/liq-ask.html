@@ -1,0 +1,115 @@
+<div class="shell">
+<main class="page-card">
+<nav aria-label="LoyaltyIQ product navigation" class="nav">
+<div class="wordmark">Loyalty<span>IQ</span></div>
+<div class="nav-links">
+<a class="nav-pill" href="https://web-production-0a66a.up.railway.app/wallet">My Cards</a>
+<div class="nav-pill">Product interface</div>
+</div>
+</nav>
+<section aria-labelledby="product-title" class="hero">
+<div class="eyebrow">Independent loyalty optimiser</div>
+<h1 id="product-title">Ask <span class="accent">LoyaltyIQ.</span></h1>
+<p class="hero-copy">Find out which loyalty programme to use, what rewards may be worth, and where value could be missed.</p>
+</section>
+<section aria-label="How the product interface works" class="section">
+<div class="interface-intro">
+<article class="intro-card">
+<div class="intro-card-label">Ask</div>
+<div class="intro-card-title">Before you spend</div>
+<p>Ask which card or loyalty programme gives the best return before you pay.</p>
+</article>
+<article class="intro-card">
+<div class="intro-card-label">Spend Check</div>
+<div class="intro-card-title">See the gaps</div>
+<p>Enter monthly spend to estimate where rewards may improve.</p>
+</article>
+<article class="intro-card">
+<div class="intro-card-label">Trust</div>
+<div class="intro-card-title">Rules first</div>
+<p>Published programme rules drive the maths. AI explains the result.</p>
+</article>
+</div>
+</section>
+<section class="section cards-section" aria-label="My Cards">
+<h2 class="cards-heading">My Cards</h2>
+<p class="cards-subhead">Select the loyalty programmes you hold. Ask, Spend Check, and Should I Join all read from here — none of them has its own card selector.</p>
+<div class="cards-selector" id="shared-programme-grid"></div>
+<div id="shared-eligibility-section"></div>
+</section>
+<div id="app">
+<section class="workspace" id="input-area"><div class="tab-bar" role="tablist"><button aria-controls="panel-ask" aria-expanded="true" aria-selected="true" class="tab active" id="tab-ask" role="tab">Ask</button><div aria-labelledby="tab-ask" class="panel-shell" id="panel-ask" role="tabpanel">
+<label for="ask-input">Where are you shopping, or which loyalty programme are you considering?</label>
+<div class="input-row">
+<input autocomplete="off" id="ask-input" placeholder="e.g. I'm at Checkers spending about R600" type="text"/>
+<button id="ask-btn" type="button">Ask</button>
+</div>
+<div aria-live="polite" class="counter" id="ask-counter"></div>
+</div><button aria-controls="panel-review" aria-expanded="false" aria-selected="false" class="tab" id="tab-review" role="tab">Spend Check</button><div aria-labelledby="tab-review" class="panel-shell" hidden="" id="panel-review" role="tabpanel">
+<p class="panel-label">Monthly spend by category. Leave a field at 0 to leave it out entirely. Pharmacy isn't asked for here — see why below.</p>
+<div class="spend-grid">
+<div class="field-group">
+<label for="cat-groceries">Groceries</label>
+<input id="cat-groceries" inputmode="numeric" min="0" placeholder="0" type="number"/>
+</div>
+<div class="field-group">
+<label for="cat-dining">Dining</label>
+<input id="cat-dining" inputmode="numeric" min="0" placeholder="0" type="number"/>
+</div>
+<div class="field-group">
+<label for="cat-clothing">Clothing</label>
+<input id="cat-clothing" inputmode="numeric" min="0" placeholder="0" type="number"/>
+</div>
+<div class="field-group">
+<label for="cat-travel">SAA-operated flights</label>
+<input id="cat-travel" inputmode="numeric" min="0" placeholder="0" type="number"/>
+</div>
+<div class="field-group">
+<label for="cat-healthbeauty">Health &amp; beauty</label>
+<input id="cat-healthbeauty" inputmode="numeric" min="0" placeholder="0" type="number"/>
+</div>
+</div>
+<p class="ask-selector-label">Tiers &amp; balances (optional)</p>
+<div id="tier-panel-section"></div>
+<div class="pharmacy-note">
+<p class="ask-selector-label">Pharmacy</p>
+<p class="wallet-note">Clicks ClubCard, 2% on the dispensing-fee portion of a purchase, not the full basket — most users can't estimate this reliably enough for a spend input, so it isn't collected as one.</p>
+</div>
+<button id="analyse-btn" type="button">Analyse</button>
+<div aria-live="polite" class="counter" id="review-counter"></div>
+</div></div><section class="join-section">
+<div class="join-header">
+<p class="join-eyebrow">Should I Join?</p>
+<p class="join-title" id="join-title">Evaluate a new programme</p>
+</div>
+<div class="join-body" id="join-body"></div>
+</section></section>
+<section aria-label="LoyaltyIQ response" aria-live="polite" id="output-area">
+</section>
+<div class="disclaimer-banner caveat-bottom">
+<span aria-hidden="true" class="disc-icon">i</span>
+<p>
+<strong>Disclaimer.</strong> LoyaltyIQ provides general information based on publicly available loyalty programme data.
+It is <strong>not financial advice</strong>, and Network Grey (Pty) Ltd is not a financial advisor.
+LoyaltyIQ can make mistakes — always verify details directly with the relevant loyalty programme before acting.
+Network Grey (Pty) Ltd has no commercial affiliation with the loyalty programmes referenced, beyond ordinary publicly available information.
+</p>
+</div>
+</div>
+<footer class="site-footer">
+<div class="footer-brand">
+<span>LoyaltyIQ</span>
+<span class="sep">·</span>
+<span>Network Grey (Pty) Ltd</span>
+<span class="sep">·</span>
+<span>Independent loyalty programme information</span>
+</div>
+<div aria-label="Legal documents" class="footer-links">
+<span>Terms (coming soon)</span>
+<span>Privacy policy (coming soon)</span>
+<span>Cookie policy (coming soon)</span>
+</div>
+</footer>
+</main>
+</div>
+<script src="https://web-production-0a66a.up.railway.app/static/js/liq-ask.js" defer></script>

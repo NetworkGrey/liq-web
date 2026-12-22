@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta
+from datetime import timedelta
 
 import pytest
 
@@ -11,23 +11,20 @@ def analyse(client, spec=SPEC, **headers):
     return client.post("/analyse", json={"message": "", "user_spec": spec}, headers=headers)
 
 
-def test_analyse_shape_the_live_page_depends_on(client, model):
+def test_spend_check_never_calls_the_model(client, model):
     body = analyse(client).get_json()
-    assert body["routing"]["total_monthly_uplift"] is None
-    assert body["response"] == model.reply
-    assert model.calls[0]["temperature"] == liq.TEMPERATURE
+    assert body["routing"]["total_monthly_uplift"] is None  # the live page checks this key
+    assert "R16.00" in body["response"] and not model.calls
+    client.post("/chat", json={"message": "hi", "user_spec": SPEC})
+    assert not model.calls
 
 
-def test_analyse_replaces_a_narration_with_an_invented_figure(client, model):
-    model.reply = "Your total uplift is R1,240 a month."
-    text = analyse(client).get_json()["response"]
-    assert "1,240" not in text and "R16.00" in text
-
-
-def test_spend_check_prompt_leaves_out_banks_not_held(client, model):
-    analyse(client)
+def test_ask_sends_no_unheld_banks_and_removes_invented_figures(client, model):
+    model.reply = "Use **Clicks ClubCard**. You save R5,525 a year."
+    body = client.post("/chat", json={"message": "R600 at Clicks", "user_spec": SPEC | {"categories": {}}}).get_json()
+    assert body["response"] == "Use **Clicks ClubCard**."
     prompt = model.calls[0]["system"]
-    assert "KB block for Clicks ClubCard" in prompt and "KB block for Better Rewards" in prompt
+    assert "KB block for Better Rewards" in prompt
     assert "KB block for UCount" not in prompt and "KB block for Capitec" not in prompt
 
 
@@ -45,9 +42,11 @@ def test_new_session_ids_do_not_reset_the_ip_limit(client, model, monkeypatch):
     assert analyse(client, **{"X-Real-IP": "5.6.7.8"}).status_code == 200
 
 
-def test_service_limit_stops_everyone(client, model, monkeypatch):
+def test_service_limit_stops_model_calls_but_not_spend_check(client, model, monkeypatch):
     monkeypatch.setattr(liq, "RATE_LIMIT_SERVICE", 1)
-    assert [analyse(client, **{"X-Real-IP": ip}).status_code for ip in ("1.1.1.1", "2.2.2.2")] == [200, 429]
+    ask = lambda ip: client.post("/chat", json={"message": "hi"}, headers={"X-Real-IP": ip}).status_code
+    assert [ask("1.1.1.1"), ask("2.2.2.2")] == [200, 429] and len(model.calls) == 1
+    assert analyse(client).status_code == 200
 
 
 def test_should_i_join_a_bank_programme_is_answered_without_the_model(client, model):
@@ -70,7 +69,7 @@ def test_session_check_is_free_and_creates_nothing(client):
 @pytest.fixture
 def cache(monkeypatch):
     monkeypatch.setattr(liq, "kb_cache", {"programmes": ["old"]})
-    monkeypatch.setattr(liq, "kb_last_fetched", datetime.utcnow() - timedelta(days=1, minutes=10))
+    monkeypatch.setattr(liq, "kb_last_fetched", liq._utcnow() - timedelta(days=1, minutes=10))
 
 
 def test_cache_older_than_a_day_refreshes(cache, monkeypatch):
