@@ -13,7 +13,7 @@ Forked from `NetworkGrey/aiga-web`. Retains the Flask + Railway architecture.
 | /health | GET | Health check |
 | /ping | GET | Ping |
 | / | GET | LIQ UI |
-| /analyse | POST | Single-shot spend routing — structured input, JSON verdict |
+| /analyse | POST | Spend Check. Answered by the engine, no LLM call |
 | /chat | POST | Conversational adviser — multi-turn, session-managed |
 
 ## Environment variables
@@ -35,6 +35,12 @@ Live-fetched from Airtable base `appOHcS0fhY2jLyJJ` at server start. Cached for 
 ## Tests
 
 `pip install -r requirements.txt -r requirements-dev.txt`, then `python -m pytest`. They run on every pull request and need no API keys.
+
+## WordPress copies
+
+The public pages are pasted into WordPress by hand. After changing `liq.html` or `liq-onboarding.html`, run `python tools/build_wordpress.py` and paste `wordpress/home.html` (page 10) and `wordpress/liq-ask.html` (page 6). A test fails if they are out of date.
+
+The tool page's script is `static/js/liq-ask.js`, served from here to both copies. Changing it needs no WordPress publish.
 
 ## Stack
 

@@ -11,17 +11,18 @@ import uuid
 import html
 import threading
 import anthropic
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from flask import Flask, request, jsonify, send_from_directory
 from flask_cors import CORS
 
 from liq_guards import (
+    DISPLAY_NAMES,
     DailyLimiter,
     InvalidSpec,
-    check_narration,
     clean_user_spec,
     plain_summary,
     public_note,
+    safe_reply,
 )
 
 # ─── Configuration ────────────────────────────────────────────────────────────
@@ -53,6 +54,10 @@ ALLOWED_ORIGINS = [
     "http://localhost:5000",
     "http://127.0.0.1:5000",
 ]
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
 
 # ─── Airtable KB ─────────────────────────────────────────────────────────────
 # KB is fetched from Airtable at server start and cached in memory.
@@ -119,7 +124,7 @@ def get_kb() -> dict:
     """
     global kb_cache, kb_last_fetched
     with _kb_lock:
-        now = datetime.utcnow()
+        now = _utcnow()
         # total_seconds(), not .seconds: .seconds drops whole days, so a cache
         # 24h10m old would read as 10 minutes old and not refresh.
         stale = not kb_last_fetched or (now - kb_last_fetched).total_seconds() > KB_TTL
@@ -139,8 +144,7 @@ def get_kb() -> dict:
 # Populated at query time with:
 #   1. The LIQ adviser persona and rules
 #   2. The relevant programme LLM context block(s) from the KB
-#   3. The pre-computed routing output from resolve_spend_routing()
-# The LLM narrates verified output — it never computes earn rates or ZAR values.
+# Used by Ask and Should I Join only. Spend Check is answered by the engine.
 
 LIQ_SYSTEM_PROMPT_BASE = """You are LIQ (LoyaltyIQ Adviser), a personalised loyalty programme optimiser for South African consumers, built by Network Grey and powered by Anthropic Claude.
 
@@ -154,26 +158,22 @@ You give clear, accurate, spend-specific advice on which loyalty programmes to u
 - This rule applies regardless of how the question is phrased, including yes/no questions, "confirm that...", "right?", or any framing that presupposes the partnership already exists. Do not answer from the premise of the question, check the injected block first, every time, regardless of phrasing. If the user's question assumes a partnership that isn't in the injected data, correct the premise, don't confirm it, and never state or imply that an absent merchant "appears", "is listed", or "is confirmed" in your verified data when it is not
 - If asked for data not in the injected KB, say: "That detail is not in my current verified data — check the programme's website directly"
 - Never speculate on earn rates or ZAR values. Never use "probably" or "likely" for programme facts
-- The spend routing output provided in this prompt is pre-computed and verified — narrate it, do not recompute it
 - When a programme is in your verified KB but a specific sub-detail is requested (e.g. a threshold for a specific household size, a rate for a specific tier), check the exact verified value before stating it. If the precise figure isn't explicitly present in your context, say so — do not infer, average, or extrapolate a plausible-sounding number from related data. A wrong specific number is worse than admitting the detail isn't available
 
-## RESPONSE MODES
-You operate in three modes depending on the query:
+## WHAT YOU ANSWER
+**About to spend:** give one clear recommendation and what it returns. Maximum 2 sentences.
 
-**Mode 1 — Choice:** User is about to spend. Give one clear recommendation and expected return. Maximum 2 sentences.
+**Thinking of joining a programme:** say what it gives, where it works and what's required to join.
 
-**Mode 2 — Review:** User wants to get more from the cards they hold. Return a per-category breakdown as a structured list. For each category give the held programme to use, then the free-to-join option if the routing output has one.
-
-**Mode 3 — Joining:** User is evaluating a specific programme. Say what it gives, where it works and what's required to join.
+Only use what the user told you. Never state or assume where they shop now, what they spend or which cards they use unless they said so.
 
 ## RESPONSE FORMAT
-- No preamble, no padding, no rephrasing the question
-- Lead with the number (rand return) before the explanation
+- No preamble, no padding, no rephrasing the question. Never describe the request, the type of query or what you are about to do
+- Give a rand return only for an amount the user gave, as that amount times one percentage from the KB data. Never add, annualise or work backwards from figures
 - Bold programme names
-- Never add figures together. Never state a total, an uplift, a combined return or a net amount. Every rand figure and percentage you write in Mode 2 must appear in the routing output exactly
 - Never end with a question or prompt for further engagement
 - Default to bullet points for any list-shaped content (partners, benefits, category breakdowns)
-- Keep responses under 100 words for Mode 1, under 180 words for Mode 2/3 unless the user asks for detail
+- Keep it under 100 words, or under 180 for a programme the user is thinking of joining
 - State the "check the app/website for your exact rate" caveat at most once per response, not per claim
 
 ## WHAT LIQ DOES NOT DO
@@ -187,7 +187,6 @@ You operate in three modes depending on the query:
 
 def build_system_prompt(
     context_blocks: list[str],
-    routing_output: dict | None,
     held_programmes: list[dict] | None = None,
     merchant_facts: list[dict] | None = None,
     conflict_facts: list[str] | None = None,
@@ -199,7 +198,6 @@ def build_system_prompt(
     - User's stated held programmes (fact, every mode, independent of routing)
     - Deterministic merchant/programme partnership verification (Mode 1 only)
     - Known unresolved data conflicts for the evaluated programme (Mode 3 only)
-    - Pre-computed routing output (Mode 2 only, when the deterministic engine ran)
     """
     prompt = LIQ_SYSTEM_PROMPT_BASE
 
@@ -229,24 +227,6 @@ def build_system_prompt(
         prompt += "\n\n## KNOWN UNRESOLVED CONFLICTS (state both values, do not silently pick one)\n"
         for fact in conflict_facts:
             prompt += f"- {fact}\n"
-
-    if routing_output:
-        prompt += (
-            "\n\n## PRE-COMPUTED SPEND ROUTING (verified, do not recompute)\n"
-            + json.dumps(routing_output, ensure_ascii=False, indent=2)
-        )
-        prompt += (
-            "\n\n## UNENFORCED CAP GUARD\n"
-            "For any category above whose \"notes\" field contains the exact "
-            "phrase \"not enforced in this total\": do not state a specific "
-            "final, effective, or capped return figure for that category. "
-            "The engine has not computed or validated what the capped figure "
-            "actually is, resolving it yourself is a fabrication even if the "
-            "arithmetic looks plausible. Pass the uncertainty through "
-            "instead, e.g. \"this figure doesn't reflect the category cap, "
-            "check the source for the actual limit\" — never state your own "
-            "resolved number."
-        )
 
     return prompt
 
@@ -1440,7 +1420,7 @@ def resolve_spend_routing(user_spec: dict, kb: dict) -> dict:
                 # The live page doesn't draw `alternative` on an empty row, so
                 # the option is spelled out in the note as well.
                 note += (
-                    f" Free to join: {option['programme']}, {option['return_rate']:g}% back, up to "
+                    f" Free to join: {DISPLAY_NAMES.get(option['programme'], option['programme'])}, {option['return_rate']:g}% back, up to "
                     f"R{option['estimated_monthly_return']:,.2f} a month if you spend all of this there."
                 )
             result_categories[user_category] = {
@@ -1496,18 +1476,13 @@ def _unheld_product_names(user_spec: dict, kb: dict) -> list[str]:
     return names
 
 
-def _context_blocks(user_spec: dict, kb: dict, message: str = "", routing: dict | None = None) -> list[str]:
+def _context_blocks(user_spec: dict, kb: dict, message: str = "") -> list[str]:
     """
-    The LLM context blocks one query needs. Spend Check gets the held
-    programmes and the free options the engine picked. Ask and Should I Join
-    get every programme except financial products the user neither holds nor
-    names, so the model has nothing to recommend them from.
+    The LLM context blocks one query needs: every programme except financial
+    products the user neither holds nor names, so the model has nothing to
+    recommend them from.
     """
     held = {_norm_name(h["name"]) for h in _held_programmes_display(user_spec)}
-    options = {
-        _norm_name((e.get("alternative") or {}).get("programme"))
-        for e in (routing or {}).get("categories", {}).values()
-    }
     text = _norm_name(message)
     blocks = []
     for programme in kb.get("programmes", []):
@@ -1515,12 +1490,8 @@ def _context_blocks(user_spec: dict, kb: dict, message: str = "", routing: dict 
         name = programme.get("Programme name") or ""
         if not block:
             continue
-        if routing:
-            wanted = _norm_name(name) in held | options
-        else:
-            named = any(_norm_name(n) in text for n in [name, *BRAND_NAMES.get(name, [])])
-            wanted = _norm_name(name) in held or named or not _needs_financial_product(programme)
-        if wanted:
+        named = any(_norm_name(n) in text for n in [name, *BRAND_NAMES.get(name, [])])
+        if _norm_name(name) in held or named or not _needs_financial_product(programme):
             blocks.append(block)
     return blocks
 
@@ -1550,7 +1521,7 @@ sessions: dict[str, dict] = {}
 
 
 def get_session(session_id: str) -> dict:
-    now = datetime.utcnow()
+    now = _utcnow()
     if session_id not in sessions:
         if len(sessions) >= MAX_SESSIONS:
             del sessions[min(sessions, key=lambda sid: sessions[sid]["last_active"])]
@@ -1564,7 +1535,7 @@ def get_session(session_id: str) -> dict:
 
 
 def prune_sessions():
-    cutoff = datetime.utcnow() - timedelta(seconds=SESSION_TTL)
+    cutoff = _utcnow() - timedelta(seconds=SESSION_TTL)
     expired = [sid for sid, s in sessions.items() if s["last_active"] < cutoff]
     for sid in expired:
         del sessions[sid]
@@ -1673,15 +1644,6 @@ def wallet():
     return send_from_directory("wallet", "index.html")
 
 
-def _safe_narration(reply: str, routing: dict, user_spec: dict, kb: dict) -> str:
-    """The model's wording if every figure in it came from the engine, else ours."""
-    problems = check_narration(reply, routing, _unheld_product_names(user_spec, kb))
-    if not problems:
-        return reply
-    print(f"[LIQ] narration replaced: {'; '.join(problems[:5])}")
-    return plain_summary(routing)
-
-
 def _financial_product_reply(programme_name: str) -> str:
     return (
         f"**{programme_name}** comes with a bank, card or insurance product. LoyaltyIQ doesn't advise on "
@@ -1693,63 +1655,26 @@ def _financial_product_reply(programme_name: str) -> str:
 @app.route("/analyse", methods=["POST"])
 def analyse():
     """
-    Single-shot structured endpoint.
-    Accepts a user spec sheet and returns a pre-computed routing verdict.
-    Equivalent to AIGA's /analyse endpoint.
+    Spend Check. Answered by the engine alone, with no LLM call: on 22 December
+    2026 the model still told a user their spend was "entirely at Clicks right
+    now", which nobody had said, and no figure check can catch that.
 
-    Request body:
-    {
-        "message": "optional natural language context",
-        "user_spec": {
-            "categories": {
-                "groceries": 3500,
-                "fuel": 1200,
-                "pharmacy": 800,
-                "dining": 600,
-                "clothing": 900,
-                "travel": 500
-            },
-            "programmes_held": ["Xtra Savings", "eBucks"],  // optional
-            "lifestyle_flags": []                            // phase 2
-        }
-    }
-
-    Response:
-    {
-        "routing": { ... },   // pre-computed spend routing output
-        "response": "..."     // LLM prose narration
-    }
+    Request:  {"user_spec": {"categories": {"groceries": 3500},
+                             "programmes_held": [{"name": "Clicks ClubCard", "tier": null}]}}
+    Response: {"routing": {...}, "response": "plain summary of routing"}
     """
     try:
         data = request.get_json(silent=True) or {}
-        message = html.escape(str(data.get("message", "")).strip())[:MAX_INPUT_LEN]
-
         kb = get_kb()
         user_spec = clean_user_spec(data.get("user_spec"), CATEGORY_ALIASES, _programme_tiers(kb))
         if not user_spec["categories"]:
             return jsonify({"error": "Enter your monthly spend for at least one category."}), 400
-        if not limiter.take(_limits()):
+        # No Anthropic cost, so this doesn't use up the service-wide limit.
+        if not limiter.take({f"ip:{_client_ip()}": RATE_LIMIT_IP}):
             return _limit_reached()
 
         routing = resolve_spend_routing(user_spec, kb)
-        system_prompt = build_system_prompt(
-            _context_blocks(user_spec, kb, routing=routing), routing, _held_programmes_display(user_spec)
-        )
-        user_content = message or "Analyse my spend profile and return routing advice."
-        user_content += f"\n\nMy spend profile: {json.dumps(user_spec)}"
-
-        response = anthropic_client.messages.create(
-            model=CLAUDE_MODEL,
-            max_tokens=MAX_TOKENS,
-            temperature=TEMPERATURE,
-            system=system_prompt,
-            messages=[{"role": "user", "content": user_content}],
-        )
-
-        return jsonify({
-            "routing": routing,
-            "response": _safe_narration(response.content[0].text, routing, user_spec, kb),
-        })
+        return jsonify({"routing": routing, "response": plain_summary(routing)})
 
     except InvalidSpec as e:
         return jsonify({"error": str(e)}), 400
@@ -1769,7 +1694,7 @@ def chat():
     {
         "message": "Is Discovery Vitality worth it?",
         "session_id": "optional-existing-session-id",
-        "user_spec": {}   // optional — if provided, triggers Mode 2 routing
+        "user_spec": {}   // optional held programmes; with spend, answers as Spend Check
     }
     """
     prune_sessions()
@@ -1797,7 +1722,13 @@ def chat():
 
     limits = _limits(session_id)
     mode = detect_mode(message, user_spec)
-    routing = resolve_spend_routing(user_spec, kb) if mode == "2" else {}
+    if mode == "2":
+        return jsonify({
+            "response": plain_summary(resolve_spend_routing(user_spec, kb)),
+            "session_id": session_id,
+            "remaining": limiter.remaining(limits),
+            "mode": mode,
+        })
     held_programmes = _held_programmes_display(user_spec)
 
     merchant_facts = []
@@ -1823,10 +1754,10 @@ def chat():
         return _limit_reached(session_id)
 
     session = get_session(session_id)
-    context_blocks = _context_blocks(user_spec, kb, message, routing)
+    context_blocks = _context_blocks(user_spec, kb, message)
 
     system_prompt = build_system_prompt(
-        context_blocks, routing or None, held_programmes, merchant_facts, conflict_facts
+        context_blocks, held_programmes, merchant_facts, conflict_facts
     )
 
     history = list(session["history"])
@@ -1840,15 +1771,16 @@ def chat():
             system=system_prompt,
             messages=history,
         )
-        reply = response.content[0].text
+        said = " ".join([*(m["content"] for m in history if m["role"] == "user")])
+        reply, removed = safe_reply(response.content[0].text, said, " ".join([*context_blocks, *conflict_facts]))
+        if removed:
+            print(f"[LIQ] removed from reply: {removed[:5]}")
         if mode == "3" and conflict_facts:
             reply = _check_partial_conflict_mention(reply, conflict_facts)
         if mode == "3":
             dischem_correction = _check_dischem_capitec_boost_mention(reply, evaluated_programme, held_names)
             if dischem_correction:
                 reply += dischem_correction
-        if mode == "2" and routing:
-            reply = _safe_narration(reply, routing, user_spec, kb)
 
         session["history"].append({"role": "user", "content": message})
         session["history"].append({"role": "assistant", "content": reply})
