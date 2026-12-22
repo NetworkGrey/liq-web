@@ -9,24 +9,41 @@ import re
 import json
 import uuid
 import html
+import threading
 import anthropic
 from datetime import datetime, timedelta
 from flask import Flask, request, jsonify, send_from_directory
 from flask_cors import CORS
+
+from liq_guards import (
+    DailyLimiter,
+    InvalidSpec,
+    check_narration,
+    clean_user_spec,
+    plain_summary,
+    public_note,
+)
 
 # ─── Configuration ────────────────────────────────────────────────────────────
 
 ANTHROPIC_API_KEY = os.environ["ANTHROPIC_API_KEY"]
 AIRTABLE_API_KEY  = os.environ["AIRTABLE_API_KEY"]
 
-CLAUDE_MODEL    = "claude-sonnet-4-6"
+CLAUDE_MODEL    = os.environ.get("CLAUDE_MODEL", "claude-sonnet-4-6")
 MAX_TOKENS      = 2048
 TEMPERATURE     = 0.3
 MAX_INPUT_LEN   = 8000
 CONTEXT_TURNS   = 10       # message pairs kept per session
 SESSION_TTL     = 86400    # 24 hours in seconds — TEMPORARY, revert to 1800 (30 min) before public launch
-RATE_LIMIT      = 100      # messages per day per session — TEMPORARY, raised for testing phase, revert to 10 before public launch
-FRICTION_PENALTY = 50      # rand penalty per friction point in optimiser
+MAX_SESSIONS    = 5000     # oldest are dropped first, so made-up session ids can't exhaust memory
+
+# Daily query limits, reset at midnight SAST. The session limit is what users
+# see. The IP limit stops a caller getting a fresh allowance by inventing a new
+# session id; it is higher because mobile users often share one IP. The service
+# limit is the ceiling on a day's Anthropic spend.
+RATE_LIMIT         = int(os.environ.get("RATE_LIMIT", 100))  # TEMPORARY, raised for testing. Homepage promises 5.
+RATE_LIMIT_IP      = int(os.environ.get("RATE_LIMIT_IP", 200))
+RATE_LIMIT_SERVICE = int(os.environ.get("RATE_LIMIT_SERVICE", 500))
 
 ALLOWED_ORIGINS = [
     "https://liq-web-production.up.railway.app",
@@ -71,7 +88,7 @@ def fetch_airtable_table(table_id: str) -> list[dict]:
         if offset:
             url += f"&offset={offset}"
         req = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(req) as resp:
+        with urllib.request.urlopen(req, timeout=15) as resp:
             data = json.loads(resp.read())
         records.extend(data.get("records", []))
         offset = data.get("offset")
@@ -91,14 +108,31 @@ def load_kb() -> dict:
     }
 
 
+KB_RETRY = 60  # after a failed refresh, wait this long before trying again
+_kb_lock = threading.Lock()
+
+
 def get_kb() -> dict:
-    """Return cached KB, refreshing if stale."""
+    """
+    Return the cached KB, refreshing if stale. If Airtable is unreachable the
+    last good copy keeps serving; only a first load with no copy at all fails.
+    """
     global kb_cache, kb_last_fetched
-    now = datetime.utcnow()
-    if not kb_cache or not kb_last_fetched or (now - kb_last_fetched).seconds > KB_TTL:
-        kb_cache = load_kb()
-        kb_last_fetched = now
-    return kb_cache
+    with _kb_lock:
+        now = datetime.utcnow()
+        # total_seconds(), not .seconds: .seconds drops whole days, so a cache
+        # 24h10m old would read as 10 minutes old and not refresh.
+        stale = not kb_last_fetched or (now - kb_last_fetched).total_seconds() > KB_TTL
+        if not kb_cache or stale:
+            try:
+                kb_cache = load_kb()
+                kb_last_fetched = now
+            except Exception as e:
+                if not kb_cache:
+                    raise
+                print(f"[LIQ] KB refresh failed, serving last good copy: {type(e).__name__}")
+                kb_last_fetched = now - timedelta(seconds=KB_TTL - KB_RETRY)
+        return kb_cache
 
 
 # ─── System Prompt ────────────────────────────────────────────────────────────
@@ -128,22 +162,22 @@ You operate in three modes depending on the query:
 
 **Mode 1 — Choice:** User is about to spend. Give one clear recommendation and expected return. Maximum 2 sentences.
 
-**Mode 2 — Review:** User wants a full audit. Return a per-category breakdown, total monthly uplift, and friction labels. Use a structured list.
+**Mode 2 — Review:** User wants to get more from the cards they hold. Return a per-category breakdown as a structured list. For each category give the held programme to use, then the free-to-join option if the routing output has one.
 
-**Mode 3 — Joining:** User is evaluating a specific programme. Return estimated monthly return for their spend, friction assessment, what's required to join, and a breakeven point if there's a cost.
+**Mode 3 — Joining:** User is evaluating a specific programme. Say what it gives, where it works and what's required to join.
 
 ## RESPONSE FORMAT
 - No preamble, no padding, no rephrasing the question
 - Lead with the number (rand return) before the explanation
 - Bold programme names
-- For Mode 2, always end with total monthly uplift if all recommendations are followed
+- Never add figures together. Never state a total, an uplift, a combined return or a net amount. Every rand figure and percentage you write in Mode 2 must appear in the routing output exactly
 - Never end with a question or prompt for further engagement
-- Flag high-friction recommendations clearly — a recommendation that requires a new bank account or insurance policy must always carry that caveat
 - Default to bullet points for any list-shaped content (partners, benefits, category breakdowns)
 - Keep responses under 100 words for Mode 1, under 180 words for Mode 2/3 unless the user asks for detail
 - State the "check the app/website for your exact rate" caveat at most once per response, not per claim
 
 ## WHAT LIQ DOES NOT DO
+- Recommend, suggest or hint at opening, switching to or taking out a bank account, bank card, credit product, insurance policy or medical aid. This applies even when the user asks directly. Say LIQ doesn't advise on financial products, then help with the cards they hold
 - Advise on financial products beyond their loyalty programme benefit
 - State earn rates or ZAR values not present in the injected KB data
 - Make programme comparisons outside the programmes present in the injected VERIFIED PROGRAMME KB DATA for this query
@@ -239,6 +273,19 @@ def build_system_prompt(
 # would violate the anti-fabrication principle. These are surfaced to the LLM
 # as "not directly comparable" rather than silently omitted or estimated.
 
+CLICKS_CATEGORY = "General Clicks/Body Shop purchases"
+
+# Points earn rules that convert to a percentage using only figures already in
+# the KB. Keyed on the exact programme, category and unit so nothing else is
+# picked up by accident: Clicks' pharmacy rule shares this unit but applies to
+# the dispensing fee only, so pricing it on a basket would overstate it.
+#   Clicks ClubCard: 1 point per R5, 10 points = R1, so R0.10 per R5 = 2%.
+POINTS_AS_PERCENT = {
+    ("Clicks ClubCard", CLICKS_CATEGORY, "points per R5"): (
+        2.0, "Applies to what you spend at Clicks and The Body Shop.",
+    ),
+}
+
 CATEGORY_ALIASES: dict[str, dict[str, list[str]]] = {
     "groceries": {
         "earn_rates":  ["Grocery"],
@@ -253,7 +300,7 @@ CATEGORY_ALIASES: dict[str, dict[str, list[str]]] = {
         "redemptions": [],
     },
     "health_beauty": {
-        "earn_rates":  ["Health & Beauty"],
+        "earn_rates":  ["Health & Beauty", CLICKS_CATEGORY],
         "redemptions": [],
     },
     "dining": {
@@ -299,6 +346,7 @@ PROGRAMME_ALIASES = {
     "vitality": "Discovery Vitality",
     "live better": "Capitec Live Better",
     "voyager": "SAA Voyager",
+    "ucount": "UCount Rewards",
 }
 
 RAND_COMPARABLE_UNITS = {
@@ -308,8 +356,7 @@ RAND_COMPARABLE_UNITS = {
     "R/litre (max)",
     "Rand per litre (max)",
     "ZAR per litre",
-    "Rand back per month (max R150)",
-}
+}  # "Rand back per month (max R150)" is a monthly ceiling, not a rate: not comparable
 
 PERCENT_UNITS = {"% cashback", "%"}
 PER_LITRE_UNITS = {
@@ -336,6 +383,10 @@ def _programme_index(kb: dict) -> dict:
     earn_by_programme: dict[str, list[dict]] = {}
     for rate in kb.get("earn_rates", []):
         for name in _linked_names(rate.get("Programme")):
+            key = (name, _select_name(rate.get("Spend category")), _select_name(rate.get("Earn rate unit")))
+            if key in POINTS_AS_PERCENT and rate.get("Earn rate value") == 1:
+                percent, note = POINTS_AS_PERCENT[key]
+                rate = {**rate, "Earn rate value": percent, "Earn rate unit": "%", "Conditions / notes": note}
             earn_by_programme.setdefault(name, []).append(rate)
 
     redemptions_by_programme: dict[str, list[dict]] = {}
@@ -623,63 +674,6 @@ def _check_dischem_capitec_boost_mention(reply: str, evaluated_programme: str | 
 
 _UNENFORCED_CAP_MARKER = "not enforced in this total"
 
-_CAP_ASSERTION_PATTERN = re.compile(
-    r"(?:capped|actual|real)(?:\s+\w+){0,2}\s+return[^.\n]{0,40}?R\s?[\d,]+"
-    r"|binding\s+(?:limit|cap)[^.\n]{0,40}?R\s?[\d,]+",
-    re.IGNORECASE,
-)
-
-
-def _check_unenforced_cap_assertion(reply: str, routing: dict | None) -> str | None:
-    """
-    Deterministic post-generation check, no LLM call. resolve_spend_routing()
-    honestly flags, in a category's `notes`, when a cap exists but isn't
-    numerically enforced ("... not enforced in this total, check the
-    source."). The narration layer has, confirmed live, overridden that
-    disclosure and stated a specific resolved capped figure as fact instead —
-    four independent live generations against the identical R4,500
-    grocery/UCount Rewards case each asserted a different confident number
-    or framing (R1,000, R900 as "actual capped return", R250, R900 again as
-    "the binding cap"), none computed or validated by the engine. This is
-    the exact failure mode the deterministic/narrative split exists to
-    prevent.
-
-    Detection pattern derived from those four real generations, not guessed,
-    and iterated once already: a first version (three generations) matched
-    "binding limit" but missed a fourth live generation that said "binding
-    cap" instead, caught during live re-verification of this same fix, not
-    hypothetically. Pattern now covers both. Checked against the whole
-    reply, not scoped to text near the flagged programme's name — one of
-    the original three violations never named the programme at all, so a
-    proximity requirement would have missed it too.
-
-    Only triggers when at least one routed category carries the unenforced-
-    cap marker; a capped-but-enforced or uncapped category is untouched.
-    Appends a correction rather than attempting in-place text surgery, same
-    pattern as _check_dischem_capitec_boost_mention() — the wrong figure's
-    exact wording and position vary too much run to run to safely splice out.
-    """
-    if not routing:
-        return None
-
-    flagged = any(
-        _UNENFORCED_CAP_MARKER in (entry.get("notes") or "")
-        for entry in routing.get("categories", {}).values()
-    )
-    if not flagged:
-        return None
-
-    if not _CAP_ASSERTION_PATTERN.search(reply):
-        return None
-
-    return (
-        "\n\nCorrection: the specific capped return figure stated above was "
-        "not computed or validated by the routing engine — this figure "
-        "doesn't reflect the category cap, check the source for the actual "
-        "limit."
-    )
-
-
 def _record_tier_name(record: dict, tier_names: dict) -> str | None:
     """Resolve a single record's Tier link field to a tier name, or None if untiered."""
     tier_field = record.get("Tier") or []
@@ -691,14 +685,28 @@ def _record_tier_name(record: dict, tier_names: dict) -> str | None:
     return None
 
 
+def _pick_rate(candidates: list[dict], lowest: bool) -> dict:
+    """
+    Bank programmes publish several rates inside ONE tier, by card type and by
+    where you shop (ABSA Tier 5 groceries: 4.5% debit, 30% credit). LIQ doesn't
+    know which card the user has, so taking the highest promises money they may
+    never see. `lowest` takes the rate they get at the least.
+    """
+    value = lambda r: r.get("Earn rate value") or 0
+    if lowest:
+        return min([r for r in candidates if value(r) > 0] or candidates, key=value)
+    return max(candidates, key=value)
+
+
 def _best_earn_match(
     earn_rates: list[dict],
     kb_categories: list[str],
     tier_names: dict,
     held_tier: str | None,
     is_held: bool,
+    lowest: bool = False,
 ) -> tuple[dict | None, bool]:
-    """Returns (best_match, tier_unspecified_flag)."""
+    """Returns (match, tier_unspecified_flag). See _pick_rate() for `lowest`."""
     candidates = []
     tier_gated_exists = False
     for rate in earn_rates:
@@ -725,11 +733,11 @@ def _best_earn_match(
         ]
         if not candidates:
             return None, False
-    return max(candidates, key=lambda r: r.get("Earn rate value") or 0), False
+    return _pick_rate(candidates, lowest), False
 
 
 def _best_bank_match(
-    earn_rates: list[dict], tier_names: dict, held_tier: str | None
+    earn_rates: list[dict], tier_names: dict, held_tier: str | None, lowest: bool = False
 ) -> tuple[dict | None, bool]:
     """Category-independent check for a held programme's general-spend cash
     back mechanic (Spend category == 'Bank / non-partner'). Only called for
@@ -760,7 +768,7 @@ def _best_bank_match(
         ]
         if not candidates:
             return None, False
-    return max(candidates, key=lambda r: r.get("Earn rate value") or 0), False
+    return _pick_rate(candidates, lowest), False
 
 
 def _bank_stepwise_value(spend_band_schedule: str, monthly_spend: float) -> float | None:
@@ -1175,51 +1183,142 @@ def _resolve_mydifference_plus_cap(spend_by_member: dict[str, float]) -> dict[st
     return results
 
 
-def _best_redemption_match(
-    redemptions: list[dict],
-    kb_categories: list[str],
-    tier_names: dict,
-    held_tier: str | None,
-    is_held: bool,
-) -> tuple[dict | None, bool]:
-    """Returns (best_match, tier_unspecified_flag)."""
-    candidates = []
-    tier_gated_exists = False
-    for r in redemptions:
-        if _select_name(r.get("Category")) not in kb_categories:
+BANK_SECTORS = {"Banking / financial services"}
+
+# Names a narration may not use for a programme the user doesn't hold.
+BRAND_NAMES = {
+    "ABSA Rewards": ["Absa"],
+    "Capitec Live Better": ["Capitec"],
+    "Discovery Vitality": ["Vitality", "Discovery Bank"],
+    "FNB eBucks": ["eBucks", "FNB"],
+    "MyDifference PLUS": ["Woolworths Financial Services"],
+    "UCount Rewards": ["UCount", "Standard Bank"],
+}
+
+
+# Caps the KB states in prose that its per-record cap fields can't hold: Better
+# Rewards shares R850 a month across several discounts, and ABSA's category cap
+# is only in the notes. Applied to one category at a time, so still a ceiling.
+MONTHLY_CAPS = {"Better Rewards": 850, "ABSA Rewards": 3000}
+
+# Held programmes with real value and no published rate. KB guidance is to
+# swipe the card; saying nothing would read as "no use here".
+UNPRICED_ADVICE = {
+    ("Xtra Savings", "groceries"):
+        "Swipe Xtra Savings at Checkers and Shoprite. Its discounts vary by item, so LIQ can't give a rand value.",
+}
+
+
+def _needs_financial_product(programme: dict) -> bool:
+    """
+    True if joining means taking out a bank, card or insurance product. LIQ
+    never recommends these to someone who doesn't hold them (Gustav, 22 Dec
+    2026). Sector is checked as well as the flag because the flag is blank on
+    FNB eBucks and Capitec Live Better, and both need a bank account.
+    """
+    return bool(
+        programme.get("Requires financial product")
+        or _select_name(programme.get("Sector")) in BANK_SECTORS
+        or (programme.get("Friction score") or 0) >= 3
+    )
+
+
+def _entry_tiers(kb: dict) -> dict:
+    """Programme name -> its lowest-ranked tier, where a new member starts."""
+    id_to_name = {p.get("_id"): p.get("Programme name") for p in kb.get("programmes", [])}
+    lowest: dict[str, tuple] = {}
+    for tier in kb.get("tiers", []):
+        rank = tier.get("Tier rank")
+        if rank is None:
             continue
-        if r.get("Return value %") is None:
-            continue
-        record_tier = _record_tier_name(r, tier_names)
-        if record_tier is not None:
-            tier_gated_exists = True
-        if is_held and held_tier is not None:
-            if record_tier is not None and record_tier != held_tier:
-                continue
-        candidates.append(r)
-    if not candidates:
-        return None, False
-    if is_held and held_tier is None and tier_gated_exists:
-        return None, True  # tier_unspecified
-    if is_held and held_tier is not None:
-        candidates = [
-            r for r in candidates
-            if _record_tier_name(r, tier_names) is None
-            or _record_tier_name(r, tier_names) == held_tier
-        ]
-        if not candidates:
-            return None, False
-    return max(candidates, key=lambda r: r.get("Return value %") or 0), False
+        for link in tier.get("Programme") or []:
+            name = link.get("name") if isinstance(link, dict) else id_to_name.get(link)
+            if name and (name not in lowest or rank < lowest[name][0]):
+                lowest[name] = (rank, tier.get("Tier name"))
+    return {name: tier for name, (_, tier) in lowest.items()}
+
+
+def _programme_tiers(kb: dict) -> dict[str, list[str]]:
+    """Canonical Programme name -> its tier names, for input validation."""
+    id_to_name = {p.get("_id"): p.get("Programme name") for p in kb.get("programmes", [])}
+    tiers = {name: [] for name in id_to_name.values() if name}
+    for tier in kb.get("tiers", []):
+        for link in tier.get("Programme") or []:
+            name = link.get("name") if isinstance(link, dict) else id_to_name.get(link)
+            if name in tiers and tier.get("Tier name"):
+                tiers[name].append(tier["Tier name"])
+    return tiers
+
+
+def _price(candidate: dict, monthly_spend: float) -> tuple[float | None, str]:
+    """
+    Estimated monthly return in rand plus the note a member should see.
+    A per-litre rate has no rand value without a fuel price, so returns None.
+    """
+    record, return_type = candidate["record"], candidate["return_type"]
+    notes = [public_note(record.get("Conditions / notes"))]
+    if candidate["bank_product"] and record.get("Tier"):
+        notes.insert(0, "Lowest published rate for your tier. Your card type and store can earn more.")
+    cap_type = record.get("Cap type")
+    cap_amount = record.get("Cap amount")
+    if cap_amount and not cap_type:
+        notes.append(f"Capped: {cap_amount}, {_UNENFORCED_CAP_MARKER}, check the source.")
+
+    if return_type != "percent":
+        return None, " ".join(n for n in notes if n)
+
+    naive = round(monthly_spend * ((record.get("Earn rate value") or 0) / 100), 2)
+    estimate = naive
+    degraded_rate = record.get("Post-cap rate")
+    if cap_type == "Rate substitution" and degraded_rate is None:
+        notes.append(f"A cap applies and is {_UNENFORCED_CAP_MARKER}.")
+    elif cap_type and cap_type != "Rate substitution" and record.get("Cap basis") == "Total card spend":
+        # Total card spend isn't collected, so this cap can't be worked out.
+        notes.append(f"A cap based on your total card spend applies and is {_UNENFORCED_CAP_MARKER}.")
+    elif cap_type:
+        result = _apply_earn_cap(
+            record, naive_return=naive, category_spend=monthly_spend, degraded_rate=degraded_rate,
+        )
+        estimate = result["estimated_monthly_return"]
+        if result["cap_note"]:
+            notes.append(f"{result['cap_note']}.")
+    monthly_cap = MONTHLY_CAPS.get(candidate["programme"])
+    if monthly_cap and estimate > monthly_cap:
+        estimate = float(monthly_cap)
+        notes.append(f"Capped at R{monthly_cap:,.2f} a month.")
+    return estimate, " ".join(n for n in notes if n)
+
+
+def _better(new: dict | None, current: dict | None) -> bool:
+    """A percent rate outranks a per-litre one, which has no rand value here."""
+    if new is None:
+        return False
+    if current is None:
+        return True
+    rank = lambda c: (c["return_type"] == "percent", c["value"])
+    return rank(new) > rank(current)
 
 
 def resolve_spend_routing(user_spec: dict, kb: dict) -> dict:
     """
-    Deterministic spend routing engine. Diffs user_spec["categories"]
-    (category -> monthly Rand spend) against the KB and returns per-category
-    best-programme recommendations plus a total monthly uplift estimate.
+    Deterministic Spend Check engine. For each spend category returns:
 
-    Returns {} if user_spec has no usable categories (unchanged placeholder
-    behaviour for Mode 1/3 queries that don't need routing).
+      best_programme   the best of the programmes the user HOLDS
+      alternative      a free programme that would do better, if there is one
+
+    Rules, each closing a fault found in the 22 December 2026 health check:
+      - A programme that needs a financial product is only ever priced for
+        someone who holds it.
+      - A programme the user doesn't hold is priced at its entry tier, never
+        its top tier.
+      - Bank rates that vary by card type use the lowest rate in the tier.
+      - Redemption percentages are published as "up to" figures. They are
+        listed as such and never turned into rand.
+      - total_monthly_uplift is always None. The old total added gross returns
+        and called them uplift. It stays hidden until LIQ knows what the user
+        earns today. The key stays because the live page checks it for null.
+
+    Returns {} if user_spec has no usable categories.
     """
     categories = user_spec.get("categories") or {}
     if not categories:
@@ -1227,31 +1326,22 @@ def resolve_spend_routing(user_spec: dict, kb: dict) -> dict:
 
     index = _programme_index(kb)
     tier_names = _tier_index(kb)
-    # liq.html sends programmes_held as a list of {"name": ..., "tier": ...,
-    # "balance": ...} objects. Normalise to dict[programme_name -> held_tier]
-    # so tier-aware matching can filter earn rate records to the user's actual
-    # tier rather than returning the best rate across all tiers.
-    raw_held = user_spec.get("programmes_held") or []
+    entry_tiers = _entry_tiers(kb)
+
     programmes_held: dict[str, str | None] = {}
-    for entry in raw_held:
+    for entry in user_spec.get("programmes_held") or []:
         if isinstance(entry, str):
             programmes_held[_norm_name(entry)] = None
         elif isinstance(entry, dict) and entry.get("name"):
             programmes_held[_norm_name(entry["name"])] = entry.get("tier") or None
 
-    # MyDifference PLUS's rewards are a superset of the base MyDifference --
-    # holding both is "PLUS held" for computation purposes, not two
-    # independent contributions. Dropping the redundant base entry here
-    # (routing only) avoids double-counting the same underlying benefit;
-    # the shared UI state still keeps both as independent entries, and the
-    # LLM-narration path (_held_programmes_display()) is untouched.
-    if _norm_name("MyDifference PLUS") in programmes_held and _norm_name("MyDifference") in programmes_held:
-        del programmes_held[_norm_name("MyDifference")]
+    # MyDifference PLUS's rewards are a superset of the base MyDifference, so
+    # holding both is "PLUS held" here, not two independent contributions.
+    if _norm_name("MyDifference PLUS") in programmes_held:
+        programmes_held.pop(_norm_name("MyDifference"), None)
 
     result_categories = {}
-    uncategorised_matches: dict[str, list[str]] = {}
-    total_uplift = 0.0
-    new_programmes_recommended: set[str] = set()
+    uncategorised: dict[str, list[str]] = {}
 
     for user_category, monthly_spend in categories.items():
         alias = CATEGORY_ALIASES.get(user_category)
@@ -1260,214 +1350,179 @@ def resolve_spend_routing(user_spec: dict, kb: dict) -> dict:
                 "monthly_spend": monthly_spend,
                 "best_programme": None,
                 "return_type": "unmapped_category",
-                "notes": f"'{user_category}' is not a category LIQ currently maps to the KB.",
+                "notes": "LIQ doesn't cover this category yet.",
             }
             continue
 
-        best_percent = None
-        best_per_litre = None
+        best_held = None
+        best_free = None
+        labels: list[str] = []
+        advice = [
+            text for (name, category), text in UNPRICED_ADVICE.items()
+            if category == user_category and _norm_name(name) in programmes_held
+        ]
 
-        for programme_name, programme in index["programmes"].items():
-            earn_rates = index["earn_rates"].get(programme_name, [])
-            redemptions = index["redemptions"].get(programme_name, [])
-
-            is_held = _norm_name(programme_name) in programmes_held
-            held_tier = programmes_held.get(_norm_name(programme_name))
-
-            earn_match, earn_tier_unspecified = _best_earn_match(
-                earn_rates, alias["earn_rates"], tier_names, held_tier, is_held
-            )
-
-            # Bank/non-partner: category-independent general-spend cash back,
-            # checked only for held programmes, never aspirationally. Competes
-            # directly against the category-specific match below — a held
-            # programme's own Bank/non-partner rate can beat that same
-            # programme's own category-specific rate. Intentional, not a bug.
-            if is_held:
-                bank_match, bank_tier_unspecified = _best_bank_match(earn_rates, tier_names, held_tier)
-                if bank_match:
-                    bank_unit = _select_name(bank_match.get("Earn rate unit"))
-                    bank_value = bank_match.get("Earn rate value") or 0
-                    bank_return_type = "percent" if bank_unit in PERCENT_UNITS else "per_litre"
-                    bank_candidate = {
-                        "programme_name": programme_name,
-                        "record": bank_match,
-                        "source_table": "earn_rates",
-                        "return_type": bank_return_type,
-                        "value": bank_value,
-                    }
-                    if bank_return_type == "percent":
-                        if best_percent is None or bank_value > best_percent["value"]:
-                            best_percent = bank_candidate
-                    else:
-                        if best_per_litre is None or bank_value > best_per_litre["value"]:
-                            best_per_litre = bank_candidate
-                elif bank_tier_unspecified:
-                    uncategorised_matches.setdefault(user_category, [])
-                    label = f"{programme_name} (Bank / non-partner rate depends on your tier — specify tier for a priced return)"
-                    if label not in uncategorised_matches[user_category]:
-                        uncategorised_matches[user_category].append(label)
-
-            source_table = None
-            record = None
-            tier_unspecified = False
-            if earn_match:
-                record, source_table = earn_match, "earn_rates"
-            elif earn_tier_unspecified:
-                tier_unspecified = True
-            else:
-                redemption_match, redemption_tier_unspecified = _best_redemption_match(
-                    redemptions, alias["redemptions"], tier_names, held_tier, is_held
-                )
-                if redemption_match:
-                    record, source_table = redemption_match, "redemptions"
-                elif redemption_tier_unspecified:
-                    tier_unspecified = True
-
-            if record is None:
-                if tier_unspecified:
-                    uncategorised_matches.setdefault(user_category, [])
-                    label = f"{programme_name} (rate depends on your tier — specify tier for a priced return)"
-                    if label not in uncategorised_matches[user_category]:
-                        uncategorised_matches[user_category].append(label)
-                else:
-                    for rate in earn_rates:
-                        category = _select_name(rate.get("Spend category"))
-                        unit = _select_name(rate.get("Earn rate unit"))
-                        if category in alias["earn_rates"] and unit not in RAND_COMPARABLE_UNITS:
-                            uncategorised_matches.setdefault(user_category, [])
-                            if programme_name not in uncategorised_matches[user_category]:
-                                uncategorised_matches[user_category].append(programme_name)
+        for name, programme in index["programmes"].items():
+            is_held = _norm_name(name) in programmes_held
+            bank_product = _needs_financial_product(programme)
+            if bank_product and not is_held:
                 continue
 
-            if source_table == "earn_rates":
-                unit = _select_name(record.get("Earn rate unit"))
-                value = record.get("Earn rate value") or 0
-                return_type = "percent" if unit in PERCENT_UNITS else "per_litre"
-            else:
-                value = record.get("Return value %") or 0
-                return_type = "percent"
+            earn_rates = index["earn_rates"].get(name, [])
+            tier = programmes_held[_norm_name(name)] if is_held else entry_tiers.get(name)
 
-            candidate = {
-                "programme_name": programme_name,
-                "record": record,
-                "source_table": source_table,
-                "return_type": return_type,
-                "value": value,
+            # is_held=True for both: an entry tier is filtered exactly like a
+            # held one, and an unknown tier is reported instead of guessed.
+            match, needs_tier = _best_earn_match(
+                earn_rates, alias["earn_rates"], tier_names, tier, True, lowest=bank_product
+            )
+            if is_held:
+                general, general_needs_tier = _best_bank_match(
+                    earn_rates, tier_names, tier, lowest=bank_product
+                )
+                needs_tier = needs_tier or general_needs_tier
+                if general and (
+                    match is None or (general.get("Earn rate value") or 0) > (match.get("Earn rate value") or 0)
+                ):
+                    match = general
+
+            if match:
+                percent = _select_name(match.get("Earn rate unit")) in PERCENT_UNITS
+                candidate = {
+                    "programme": name,
+                    "record": match,
+                    "return_type": "percent" if percent else "per_litre",
+                    "value": match.get("Earn rate value") or 0,
+                    "bank_product": bank_product,
+                }
+                if is_held and _better(candidate, best_held):
+                    best_held = candidate
+                elif not is_held and _better(candidate, best_free):
+                    best_free = candidate
+                continue
+
+            if not is_held:
+                continue
+            if needs_tier:
+                labels.append(f"{name} (add your tier to see a return)")
+                continue
+            up_to = [
+                r.get("Return value %") for r in index["redemptions"].get(name, [])
+                if _select_name(r.get("Category")) in alias["redemptions"] and r.get("Return value %")
+            ]
+            if up_to:
+                labels.append(f"{name} (up to {max(up_to):g}%, depends on your status and what you buy)")
+            elif any(_select_name(r.get("Spend category")) in alias["earn_rates"] for r in earn_rates):
+                labels.append(f"{name} (earns here, no rate LIQ can price)")
+
+        if labels:
+            uncategorised[user_category] = labels
+
+        option = None
+        if _better(best_free, best_held):
+            estimate, notes = _price(best_free, monthly_spend)
+            option = {
+                "programme": best_free["programme"],
+                "return_type": best_free["return_type"],
+                "return_rate": best_free["value"],
+                "estimated_monthly_return": estimate,
+                # The live page shows the notes but not the option's rand value.
+                "notes": " ".join(filter(None, [
+                    f"Free to join, up to R{estimate:,.2f} a month if you spend all of this there."
+                    if estimate is not None else "Free to join.",
+                    notes,
+                ])),
             }
 
-            if return_type == "percent":
-                if best_percent is None or value > best_percent["value"]:
-                    best_percent = candidate
-            else:
-                if best_per_litre is None or value > best_per_litre["value"]:
-                    best_per_litre = candidate
-
-        best_overall = best_percent or best_per_litre
-        alternative = best_per_litre if best_percent else None
-
-        if best_overall is None:
+        if best_held is None:
+            note = " ".join(advice) or "None of your selected cards has a rate LIQ can price here."
+            if option and option["estimated_monthly_return"] is not None:
+                # The live page doesn't draw `alternative` on an empty row, so
+                # the option is spelled out in the note as well.
+                note += (
+                    f" Free to join: {option['programme']}, {option['return_rate']:g}% back, up to "
+                    f"R{option['estimated_monthly_return']:,.2f} a month if you spend all of this there."
+                )
             result_categories[user_category] = {
                 "monthly_spend": monthly_spend,
                 "best_programme": None,
                 "return_type": "no_match",
-                "notes": "No programme in the current verified KB has a priceable rate for this category.",
+                "notes": note,
+                **({"alternative": option} if option else {}),
             }
             continue
 
-        programme_name = best_overall["programme_name"]
-        programme = index["programmes"].get(programme_name, {})
-        record = best_overall["record"]
-        return_type = best_overall["return_type"]
-        value = best_overall["value"]
-
-        entry = {
+        estimate, notes = _price(best_held, monthly_spend)
+        notes = " ".join([notes, *advice]).strip()
+        result_categories[user_category] = {
             "monthly_spend": monthly_spend,
-            "best_programme": programme_name,
-            "return_type": return_type,
-            "return_rate": value,
-            "source_table": best_overall["source_table"],
-            "friction_score": programme.get("Friction score"),
-            "requires_financial_product": programme.get("Requires financial product", False),
-            "notes": record.get("Conditions / notes") or record.get("Notes") or "",
+            "best_programme": best_held["programme"],
+            "return_type": best_held["return_type"],
+            "return_rate": best_held["value"],
+            "source_table": "earn_rates",
+            "friction_score": None,               # already held, nothing to join
+            "requires_financial_product": False,  # already held, nothing to take out
+            "notes": notes,
+            "estimated_monthly_return": estimate,
+            "_rule": best_held["record"].get("Rule name") or "",
+            **({"alternative": option} if option else {}),
         }
 
-        cap_type = record.get("Cap type")
-        cap_basis = record.get("Cap basis")
-
-        # Cap amount is free text (e.g. "R150/month" or "20% of monthly
-        # spend"), not a structured number. Only surfaced as an unenforced
-        # caveat when Cap type hasn't been structured yet -- once Cap type
-        # is set, the branch below enforces it (or explicitly narrates why
-        # it can't), so this free-text fallback would be stale/contradictory
-        # if left firing unconditionally alongside the structured path.
-        cap_amount = record.get("Cap amount")
-        if cap_amount and not cap_type:
-            cap_note = f"Capped: {cap_amount}, not enforced in this total, check the source."
-            entry["notes"] = f"{entry['notes']} {cap_note}".strip()
-
-        if return_type == "percent":
-            estimated_return = round(monthly_spend * (value / 100), 2)
-
-            if cap_type == "Rate substitution":
-                degraded_rate = record.get("Post-cap rate")
-                if degraded_rate is None:
-                    # Known gap: degraded_rate isn't sourced from a field on
-                    # every Rate substitution record yet. Leave uncapped and
-                    # narrate rather than raise inside a live request.
-                    entry["notes"] = (
-                        f"{entry['notes']} Rate substitution cap present but "
-                        f"not enforced (no Post-cap rate on record)."
-                    ).strip()
-                else:
-                    cap_result = _apply_earn_cap(
-                        record, naive_return=estimated_return,
-                        category_spend=monthly_spend, degraded_rate=degraded_rate,
-                    )
-                    estimated_return = cap_result["estimated_monthly_return"]
-                    if cap_result["cap_note"]:
-                        entry["notes"] = f"{entry['notes']} {cap_result['cap_note']}".strip()
-            elif cap_type and cap_basis == "Total card spend":
-                # Total card spend isn't tracked anywhere in user_spec today
-                # (six category-level inputs only, per the live Review form).
-                # Can't enforce without it -- narrate rather than guess or crash.
-                entry["notes"] = (
-                    f"{entry['notes']} Cap present but not enforced "
-                    f"(requires total card spend, not currently tracked)."
-                ).strip()
-            elif cap_type:
-                cap_result = _apply_earn_cap(
-                    record, naive_return=estimated_return, category_spend=monthly_spend,
-                )
-                estimated_return = cap_result["estimated_monthly_return"]
-                if cap_result["cap_note"]:
-                    entry["notes"] = f"{entry['notes']} {cap_result['cap_note']}".strip()
-
-            entry["estimated_monthly_return"] = estimated_return
-            total_uplift += estimated_return
-            if _norm_name(programme_name) not in programmes_held:
-                new_programmes_recommended.add(programme_name)
-
-        if alternative:
-            entry["alternative"] = {
-                "programme": alternative["programme_name"],
-                "return_type": alternative["return_type"],
-                "return_rate": alternative["value"],
-                "notes": "Not directly comparable to the percent-based recommendation above — "
-                         "this is a flat per-litre rate and cannot be priced without a fuel price assumption.",
-            }
-
-        result_categories[user_category] = entry
-
-    friction_penalty_applied = FRICTION_PENALTY * len(new_programmes_recommended)
-    total_uplift_net = round(total_uplift - friction_penalty_applied, 2)
+    # UCount's Choose Your Own Rewards covers ONE of Grocery, Fashion or
+    # Lifestyle, so two CYOR returns can never both be earned.
+    chosen = [e for e in result_categories.values() if "CYOR" in e.get("_rule", "")]
+    if len(chosen) > 1:
+        for entry in chosen:
+            entry["notes"] += " UCount lets you choose one of Grocery, Fashion or Lifestyle, so you earn only one of these."
+    for entry in result_categories.values():
+        entry.pop("_rule", None)
 
     return {
         "categories": result_categories,
-        "uncategorised_kb_matches": uncategorised_matches,
-        "total_monthly_uplift": total_uplift_net,
-        "friction_penalty_applied": friction_penalty_applied,
+        "uncategorised_kb_matches": uncategorised,
+        "total_monthly_uplift": None,
+        "friction_penalty_applied": 0,
     }
+
+
+def _unheld_product_names(user_spec: dict, kb: dict) -> list[str]:
+    """Financial-product programmes, and their brands, the user doesn't hold."""
+    held = {_norm_name(h["name"]) for h in _held_programmes_display(user_spec)}
+    names = []
+    for programme in kb.get("programmes", []):
+        name = programme.get("Programme name")
+        if name and _norm_name(name) not in held and _needs_financial_product(programme):
+            names += [name, *BRAND_NAMES.get(name, [])]
+    return names
+
+
+def _context_blocks(user_spec: dict, kb: dict, message: str = "", routing: dict | None = None) -> list[str]:
+    """
+    The LLM context blocks one query needs. Spend Check gets the held
+    programmes and the free options the engine picked. Ask and Should I Join
+    get every programme except financial products the user neither holds nor
+    names, so the model has nothing to recommend them from.
+    """
+    held = {_norm_name(h["name"]) for h in _held_programmes_display(user_spec)}
+    options = {
+        _norm_name((e.get("alternative") or {}).get("programme"))
+        for e in (routing or {}).get("categories", {}).values()
+    }
+    text = _norm_name(message)
+    blocks = []
+    for programme in kb.get("programmes", []):
+        block = programme.get("LLM context block")
+        name = programme.get("Programme name") or ""
+        if not block:
+            continue
+        if routing:
+            wanted = _norm_name(name) in held | options
+        else:
+            named = any(_norm_name(n) in text for n in [name, *BRAND_NAMES.get(name, [])])
+            wanted = _norm_name(name) in held or named or not _needs_financial_product(programme)
+        if wanted:
+            blocks.append(block)
+    return blocks
 
 
 # ─── Mode Detection ───────────────────────────────────────────────────────────
@@ -1497,9 +1552,10 @@ sessions: dict[str, dict] = {}
 def get_session(session_id: str) -> dict:
     now = datetime.utcnow()
     if session_id not in sessions:
+        if len(sessions) >= MAX_SESSIONS:
+            del sessions[min(sessions, key=lambda sid: sessions[sid]["last_active"])]
         sessions[session_id] = {
             "history": [],
-            "message_count": 0,
             "created": now,
             "last_active": now,
         }
@@ -1512,6 +1568,33 @@ def prune_sessions():
     expired = [sid for sid, s in sessions.items() if s["last_active"] < cutoff]
     for sid in expired:
         del sessions[sid]
+
+
+# ─── Query limits ─────────────────────────────────────────────────────────────
+
+limiter = DailyLimiter()
+
+
+def _client_ip() -> str:
+    """
+    Railway's edge sets X-Real-IP to the connecting address. X-Forwarded-For
+    is not used: a caller can put anything they like in it.
+    """
+    return request.headers.get("X-Real-IP") or request.remote_addr or "unknown"
+
+
+def _limits(session_id: str = "") -> dict[str, int]:
+    limits = {f"ip:{_client_ip()}": RATE_LIMIT_IP, "service": RATE_LIMIT_SERVICE}
+    if session_id:
+        limits[f"session:{session_id}"] = RATE_LIMIT
+    return limits
+
+
+def _limit_reached(session_id: str = ""):
+    return jsonify({
+        "error": "Daily limit reached. Come back tomorrow.",
+        **({"session_id": session_id} if session_id else {}),
+    }), 429
 
 
 # ─── Flask App ────────────────────────────────────────────────────────────────
@@ -1537,6 +1620,9 @@ def add_cors(response):
         response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
         response.headers["Access-Control-Allow-Headers"] = "Content-Type"
         response.headers["Access-Control-Max-Age"] = "86400"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "SAMEORIGIN"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     return response
 
 
@@ -1562,13 +1648,8 @@ def stats():
 @app.route("/session", methods=["GET"])
 def session_status():
     """Return remaining query count for a session without consuming a query."""
-    session_id = request.args.get("session_id", "")
-    if not session_id:
-        return jsonify({"remaining": RATE_LIMIT})
-    prune_sessions()
-    s = get_session(session_id)
-    remaining = max(0, RATE_LIMIT - s["message_count"])
-    return jsonify({"remaining": remaining})
+    session_id = request.args.get("session_id", "")[:64]
+    return jsonify({"remaining": min(RATE_LIMIT, limiter.remaining(_limits(session_id)))})
 
 
 @app.route("/ping", methods=["GET", "OPTIONS"])
@@ -1590,6 +1671,23 @@ def onboarding():
 def wallet():
     # No auth enforced during beta — same inert sign-in placeholder pattern as Review/Join.
     return send_from_directory("wallet", "index.html")
+
+
+def _safe_narration(reply: str, routing: dict, user_spec: dict, kb: dict) -> str:
+    """The model's wording if every figure in it came from the engine, else ours."""
+    problems = check_narration(reply, routing, _unheld_product_names(user_spec, kb))
+    if not problems:
+        return reply
+    print(f"[LIQ] narration replaced: {'; '.join(problems[:5])}")
+    return plain_summary(routing)
+
+
+def _financial_product_reply(programme_name: str) -> str:
+    return (
+        f"**{programme_name}** comes with a bank, card or insurance product. LoyaltyIQ doesn't advise on "
+        "taking out financial products, so it can't tell you whether to join.\n\n"
+        "If you already hold it, tick it under My Cards and LoyaltyIQ will help you get more from it."
+    )
 
 
 @app.route("/analyse", methods=["POST"])
@@ -1625,45 +1723,36 @@ def analyse():
     try:
         data = request.get_json(silent=True) or {}
         message = html.escape(str(data.get("message", "")).strip())[:MAX_INPUT_LEN]
-        user_spec = data.get("user_spec", {})
-
-        if not user_spec and not message:
-            return jsonify({"error": "Empty request"}), 400
 
         kb = get_kb()
+        user_spec = clean_user_spec(data.get("user_spec"), CATEGORY_ALIASES, _programme_tiers(kb))
+        if not user_spec["categories"]:
+            return jsonify({"error": "Enter your monthly spend for at least one category."}), 400
+        if not limiter.take(_limits()):
+            return _limit_reached()
+
         routing = resolve_spend_routing(user_spec, kb)
-
-        # Pull LLM context blocks for all relevant programmes
-        context_blocks = [
-            p.get("LLM context block", "")
-            for p in kb["programmes"]
-            if p.get("LLM context block")
-        ]
-
-        held_programmes = _held_programmes_display(user_spec)
-        system_prompt = build_system_prompt(context_blocks, routing, held_programmes)
-
+        system_prompt = build_system_prompt(
+            _context_blocks(user_spec, kb, routing=routing), routing, _held_programmes_display(user_spec)
+        )
         user_content = message or "Analyse my spend profile and return routing advice."
-        if routing:
-            user_content += f"\n\nMy spend profile: {json.dumps(user_spec)}"
+        user_content += f"\n\nMy spend profile: {json.dumps(user_spec)}"
 
         response = anthropic_client.messages.create(
             model=CLAUDE_MODEL,
             max_tokens=MAX_TOKENS,
+            temperature=TEMPERATURE,
             system=system_prompt,
             messages=[{"role": "user", "content": user_content}],
         )
-        reply = response.content[0].text
-        if routing:
-            cap_correction = _check_unenforced_cap_assertion(reply, routing)
-            if cap_correction:
-                reply += cap_correction
 
         return jsonify({
             "routing": routing,
-            "response": reply,
+            "response": _safe_narration(response.content[0].text, routing, user_spec, kb),
         })
 
+    except InvalidSpec as e:
+        return jsonify({"error": str(e)}), 400
     except Exception as e:
         print(f"[LIQ] /analyse error: {e}")
         return jsonify({"error": "Analysis failed. Please try again."}), 500
@@ -1688,8 +1777,7 @@ def chat():
     try:
         data = request.get_json(silent=True) or {}
         raw_message = str(data.get("message", "")).strip()
-        session_id = str(data.get("session_id", "")).strip() or str(uuid.uuid4())
-        user_spec = data.get("user_spec", {})
+        session_id = str(data.get("session_id") or "").strip()[:64] or str(uuid.uuid4())
     except Exception:
         return jsonify({"error": "Invalid request."}), 400
 
@@ -1697,15 +1785,17 @@ def chat():
         return jsonify({"error": "Empty message."}), 400
 
     message = html.escape(raw_message)[:MAX_INPUT_LEN]
-    session = get_session(session_id)
 
-    if session["message_count"] >= RATE_LIMIT:
-        return jsonify({
-            "error": "Daily limit reached. Come back tomorrow.",
-            "session_id": session_id,
-        }), 429
+    try:
+        kb = get_kb()
+        user_spec = clean_user_spec(data.get("user_spec"), CATEGORY_ALIASES, _programme_tiers(kb))
+    except InvalidSpec as e:
+        return jsonify({"error": str(e)}), 400
+    except Exception as e:
+        print(f"[LIQ] /chat KB error: {e}")
+        return jsonify({"error": "Something went wrong. Please try again."}), 500
 
-    kb = get_kb()
+    limits = _limits(session_id)
     mode = detect_mode(message, user_spec)
     routing = resolve_spend_routing(user_spec, kb) if mode == "2" else {}
     held_programmes = _held_programmes_display(user_spec)
@@ -1718,14 +1808,22 @@ def chat():
     conflict_facts = []
     if mode == "3":
         evaluated_programme = _detect_evaluated_programme(message, kb)
+        if evaluated_programme in _unheld_product_names(user_spec, kb):
+            # Answered in code, not by the model, so it can't drift.
+            return jsonify({
+                "response": _financial_product_reply(evaluated_programme),
+                "session_id": session_id,
+                "remaining": limiter.remaining(limits),
+                "mode": mode,
+            })
         if evaluated_programme:
             conflict_facts = _detect_conflict_facts(evaluated_programme, kb)
 
-    context_blocks = [
-        p.get("LLM context block", "")
-        for p in kb["programmes"]
-        if p.get("LLM context block")
-    ]
+    if not limiter.take(limits):
+        return _limit_reached(session_id)
+
+    session = get_session(session_id)
+    context_blocks = _context_blocks(user_spec, kb, message, routing)
 
     system_prompt = build_system_prompt(
         context_blocks, routing or None, held_programmes, merchant_facts, conflict_facts
@@ -1750,21 +1848,16 @@ def chat():
             if dischem_correction:
                 reply += dischem_correction
         if mode == "2" and routing:
-            cap_correction = _check_unenforced_cap_assertion(reply, routing)
-            if cap_correction:
-                reply += cap_correction
+            reply = _safe_narration(reply, routing, user_spec, kb)
 
         session["history"].append({"role": "user", "content": message})
         session["history"].append({"role": "assistant", "content": reply})
         if len(session["history"]) > CONTEXT_TURNS * 2:
             session["history"] = session["history"][-(CONTEXT_TURNS * 2):]
-        session["message_count"] += 1
-
-        remaining = RATE_LIMIT - session["message_count"]
         return jsonify({
             "response": reply,
             "session_id": session_id,
-            "remaining": remaining,
+            "remaining": limiter.remaining(limits),
             "mode": mode,
         })
 
@@ -1773,7 +1866,7 @@ def chat():
             return jsonify({
                 "response": "LIQ is overloaded right now. Try again in a moment.",
                 "session_id": session_id,
-                "remaining": RATE_LIMIT - session["message_count"],
+                "remaining": limiter.remaining(limits),
             }), 200
         return jsonify({"error": "Could not reach LIQ. Please try again."}), 500
     except Exception as e:
@@ -1785,4 +1878,8 @@ def chat():
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
-    app.run(host="0.0.0.0", port=port)
+    # Railway's start command is `python app.py`. waitress is a production
+    # server with one process and several threads, which the in-memory
+    # sessions and query limits rely on.
+    from waitress import serve
+    serve(app, host="0.0.0.0", port=port, threads=8)
