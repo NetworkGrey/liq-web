@@ -360,7 +360,7 @@
       border: 1px solid var(--blue);
       border-radius: var(--radius);
       background: var(--blue);
-      color: #fff;
+      color: var(--ink);
       cursor: pointer;
       font-family: var(--font-body);
       font-size: var(--text-sm);
@@ -588,32 +588,6 @@
       margin: 0 0 2px;
     }
 
-    .signin-banner {
-      border-left: 4px solid var(--blue);
-      background: var(--blue-soft);
-      padding: 16px 18px;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 16px;
-      flex-wrap: wrap;
-      margin-bottom: 18px;
-    }
-    .signin-title { font-family: var(--font-heading); font-weight: 700; font-size: var(--text-base); color: var(--ink); margin: 0; }
-    .signin-copy { font-family: var(--font-body); font-size: var(--text-xs); color: var(--ink-2); margin: 2px 0 0; }
-    .signin-btn {
-      min-height: 40px;
-      border: 1px solid var(--blue);
-      background: var(--blue);
-      color: #fff;
-      font-family: var(--font-body);
-      font-size: var(--text-sm);
-      font-weight: 700;
-      padding: 0 18px;
-      cursor: default;
-      white-space: nowrap;
-    }
-    .signin-btn:disabled { opacity: 1; }
 
     .wallet-grid {
       display: grid;
@@ -653,31 +627,6 @@
     .join-title { font-family: var(--font-heading); font-weight: 700; font-size: var(--text-lg); color: var(--ink); margin: 0; }
     .join-body { padding: 0 20px 20px; font-family: var(--font-body); font-size: var(--text-sm); color: var(--ink-2); }
 
-    .join-locked {
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      text-align: center;
-      gap: 6px;
-      padding: 32px 20px 8px;
-      color: var(--ink-3);
-    }
-    .join-locked-icon { color: var(--muted); }
-    .join-locked-title {
-      font-family: var(--font-heading);
-      font-weight: 700;
-      font-size: var(--text-base);
-      color: var(--ink-2);
-      margin: 6px 0 0;
-    }
-    .join-locked-reason {
-      font-family: var(--font-body);
-      font-size: var(--text-sm);
-      color: var(--ink-3);
-      margin: 0;
-      max-width: 420px;
-    }
-    .join-locked-cta { margin: 14px 0 4px; }
 
     .join-held-section {
       margin-top: 22px;
@@ -770,15 +719,6 @@
 
     .thread-answer .prose-output { border: 0; padding: 0; margin: 0; box-shadow: none; }
 
-    .hero-number {
-      font-family: var(--font-heading);
-      font-size: var(--text-answer);
-      line-height: .9;
-      letter-spacing: -.02em;
-      font-weight: 700;
-      color: var(--blue);
-      margin-bottom: 12px;
-    }
 
     .hero-rule,
     .section-rule {
@@ -1073,7 +1013,6 @@
       .tier-panel-row { grid-template-columns: 1fr; }
       .routing-row-main { grid-template-columns: 1fr 1fr; align-items: start; }
       .routing-row-main .routing-friction { grid-column: 1 / -1; }
-      .hero-number { font-size: var(--text-answer-mobile); }
       .site-footer { padding-bottom: 24px; }
     }
 
@@ -1122,7 +1061,7 @@
 <article class="intro-card">
 <div class="intro-card-label">Trust</div>
 <div class="intro-card-title">Rules first</div>
-<p>Verified rules drive the maths. AI explains the result.</p>
+<p>Published programme rules drive the maths. AI explains the result.</p>
 </article>
 </div>
 </section>
@@ -1141,13 +1080,6 @@
 </div>
 <div aria-live="polite" class="counter" id="ask-counter"></div>
 </div><button aria-controls="panel-review" aria-expanded="false" aria-selected="false" class="tab" id="tab-review" role="tab">Spend Check</button><div aria-labelledby="tab-review" class="panel-shell" hidden="" id="panel-review" role="tabpanel">
-<div class="signin-banner">
-<div>
-<p class="signin-title">Unlock Spend Check</p>
-<p class="signin-copy">Free to sign in, no card upload required.</p>
-</div>
-<button class="signin-btn" disabled="" type="button">Coming soon</button>
-</div>
 <p class="panel-label">Monthly spend by category. Leave a field at 0 to leave it out entirely. Pharmacy isn't asked for here — see why below.</p>
 <div class="spend-grid">
 <div class="field-group">
@@ -1308,7 +1240,7 @@
 
       // LLM prose
       if (data.response) {
-        area.appendChild(renderProse(data.response, mode));
+        area.appendChild(renderProse(data.response));
       }
     }
 
@@ -1337,25 +1269,13 @@
       return html;
     }
 
-    function renderProse(text, mode) {
+    function renderProse(text) {
       const div = document.createElement("div");
       div.className = "prose-output";
 
       // FIX: a "##" that appears mid-sentence (LLM didn't put it on its
       // own line) is forced onto a new line before block parsing below.
       const normalized = text.replace(/([^\n])##/g, "$1\n##");
-
-      // Extract hero number for Mode 1 and 3 (independent of markdown structure)
-      const randMatch = normalized.match(/R(\d[\d,]+)/);
-      if ((mode === "1" || mode === "3") ? randMatch : false) {
-        const hero = document.createElement("div");
-        hero.className = "hero-number";
-        hero.textContent = `R${randMatch[1]}`;
-        div.appendChild(hero);
-        const rule = document.createElement("hr");
-        rule.className = "hero-rule";
-        div.appendChild(rule);
-      }
 
       // Block-level parse: markdown tables, ## / # headings, --- rules.
       // Everything else passes through with inline bold/italic only.
@@ -1435,8 +1355,16 @@
     function renderAlternativeHtml(alt) {
       const rateText = formatReturnRate(alt.return_type, alt.return_rate);
       const notes = alt.notes ? ` — ${escapeHtml(alt.notes)}` : "";
-      return `<div class="routing-alternative">Alternative: <strong>${escapeHtml(alt.programme)}</strong> — ${rateText}${notes}</div>`;
+      return `<div class="routing-alternative">Alternative: <strong>${escapeHtml(programmeLabel(alt.programme))}</strong> — ${rateText}${notes}</div>`;
     }
+
+    const CATEGORY_LABELS = {
+      groceries: "Groceries", dining: "Dining", clothing: "Clothing",
+      travel: "SAA-operated flights", health_beauty: "Health and beauty",
+    };
+    const categoryLabel = key => CATEGORY_LABELS[key] || key;
+    // "Better Rewards" alone doesn't say whose programme it is.
+    const programmeLabel = name => (PROGRAMME_CATALOG_BY_VALUE[name] || { label: name }).label;
 
     function renderRoutingRow(categoryName, cat) {
       const row = document.createElement("div");
@@ -1446,8 +1374,8 @@
         row.classList.add("routing-row-empty");
         row.innerHTML = `
           <div class="routing-row-main">
-            <div class="routing-category">${escapeHtml(categoryName)}</div>
-            <div class="routing-empty-msg">No priceable match</div>
+            <div class="routing-category">${escapeHtml(categoryLabel(categoryName))}</div>
+            <div class="routing-empty-msg">No rand value</div>
           </div>
           ${cat.notes ? `<div class="routing-notes">${escapeHtml(cat.notes)}</div>` : ""}
         `;
@@ -1463,8 +1391,8 @@
 
       row.innerHTML = `
         <div class="routing-row-main">
-          <div class="routing-category">${escapeHtml(categoryName)}</div>
-          <div class="routing-programme">${escapeHtml(cat.best_programme)}</div>
+          <div class="routing-category">${escapeHtml(categoryLabel(categoryName))}</div>
+          <div class="routing-programme">${escapeHtml(programmeLabel(cat.best_programme))}</div>
           <div class="routing-rate">${rateText}</div>
           <div class="routing-return">${returnText}</div>
           ${frictionHtml}
@@ -1486,7 +1414,7 @@
       entries.forEach(([categoryName, matches]) => {
         const row = document.createElement("p");
         row.className = "routing-uncategorised-row";
-        row.innerHTML = `<strong>${escapeHtml(categoryName)}:</strong> ${escapeHtml(matches.join(", "))}`;
+        row.innerHTML = `<strong>${escapeHtml(categoryLabel(categoryName))}:</strong> ${escapeHtml(matches.join(", "))}`;
         div.appendChild(row);
       });
       return div;
@@ -1645,11 +1573,13 @@
         }
 
         const data = await res.json();
+        if (!res.ok) {
+          showError(data.error || "Something went wrong. Please try again.");
+          return;
+        }
         setRemaining(remaining - 1);
         renderResponse(data, "2");
         appendOtherAcknowledgement(area, otherAckText);
-        markReviewCompleted();
-        renderJoinSection();
 
       } catch {
         showError("LoyaltyIQ is unavailable right now. Try again in a moment.");
@@ -1675,23 +1605,25 @@
     // abbreviations). Order is alphabetical by each item's own sort name,
     // "Other" pinned last regardless -- the Woolworths row sorts by its
     // first child, "MyDifference", not by "Woolworths" itself.
+    // `financial` marks programmes that need a bank, card or insurance product.
+    // They can be held, but are never offered under Should I Join.
     const PROGRAMME_CATALOG = [
-      { key: "absa", value: "Absa Rewards", label: "Absa Rewards",
+      { key: "absa", value: "Absa Rewards", financial: true, label: "Absa Rewards",
         tiers: ["Tier 1", "Tier 2", "Tier 3", "Tier 4", "Tier 5"],
         pointsLabel: "Current Absa Rewards balance (optional)" },
       { key: "betterrewards", value: "Better Rewards", label: "Dis-Chem Better Rewards" },
-      { key: "capitec", value: "Capitec Live Better", label: "Capitec Live Better" },
+      { key: "capitec", value: "Capitec Live Better", financial: true, label: "Capitec Live Better" },
       { key: "clicks", value: "Clicks ClubCard", label: "Clicks ClubCard" },
-      { key: "vitality", value: "Discovery Vitality", label: "Discovery Vitality",
+      { key: "vitality", value: "Discovery Vitality", financial: true, label: "Discovery Vitality",
         tiers: ["Blue", "Bronze", "Silver", "Gold", "Diamond"],
         pointsLabel: "Current Vitality points this year (optional)" },
-      { key: "fnbebucks", value: "FNB eBucks", label: "FNB eBucks",
+      { key: "fnbebucks", value: "FNB eBucks", financial: true, label: "FNB eBucks",
         tiers: ["FNB Easy PAYU", "FNB Easy Bundle", "FNB Aspire", "FNB Premier", "FNB Private Clients", "FNB Private Wealth", "RMB Private Bank"],
         pointsLabel: "Current eBucks balance (optional)" },
       { isGroup: true, groupLabel: "Woolworths", children: [
           { key: "mydifference", value: "MyDifference", label: "MyDifference",
             tiers: ["Loyal", "Ambassador", "VIP"] },
-          { key: "mydifferenceplus", value: "MyDifference PLUS", label: "MyDifference PLUS" },
+          { key: "mydifferenceplus", value: "MyDifference PLUS", financial: true, label: "MyDifference PLUS" },
         ] },
       { key: "voyager", value: "SAA Voyager", label: "SAA Voyager",
         tiers: ["Blue", "Silver", "Gold", "Platinum"],
@@ -1699,7 +1631,7 @@
       { key: "shellvplus", value: "Shell V+", label: "Shell V+",
         tiers: ["V+ Regular", "V+ Super", "V+ Premium", "V+ Ultra", "V+ Ultra Plus", "V+ Ultra *****"],
         pointsLabel: "Current ZAR cashback balance this period (optional)" },
-      { key: "ucount", value: "UCount Rewards", label: "Standard Bank UCount",
+      { key: "ucount", value: "UCount Rewards", financial: true, label: "Standard Bank UCount",
         tiers: ["Tier 1", "Tier 2", "Tier 3", "Tier 4", "Tier 5"],
         pointsLabel: "Current UCount Rewards points balance (optional)" },
       { key: "xtrasavings", value: "Xtra Savings", label: "Xtra Savings" },
@@ -2060,52 +1992,12 @@
       });
     }
 
-    // ─── Join: session-gated single-programme evaluation ────────────────────
+    // ─── Should I Join: free and open, no Spend Check needed first ─────────
 
-    function getReviewState() {
-      let completed = false;
-      try {
-        completed = sessionStorage.getItem("liq_review_completed") === "1";
-      } catch {}
-      return { completed };
-    }
-
-    function markReviewCompleted() {
-      try {
-        sessionStorage.setItem("liq_review_completed", "1");
-      } catch {}
-    }
-
-    // Re-derives Join's entire UI from current session state every time it's
-    // called. Never assumes a prior render is still valid — this is the one
-    // gate check, run on load, on bfcache restores, and right after a Spend
-    // Check submission succeeds, rather than a one-shot first-visit check.
     function renderJoinSection() {
-      const { completed } = getReviewState();
       const body = document.getElementById("join-body");
-      if (!completed) {
-        body.innerHTML = renderJoinLockedHtml();
-        document.getElementById("join-goto-review-btn").addEventListener("click", () => switchTab("review"));
-        return;
-      }
       body.innerHTML = renderJoinPickerHtml();
       wireJoinUnlocked();
-    }
-
-    function renderJoinLockedHtml() {
-      return `
-        <div class="join-locked">
-          <div class="join-locked-icon" aria-hidden="true">
-            <svg fill="none" height="28" stroke="currentColor" stroke-width="1.6" viewBox="0 0 24 24" width="28">
-              <rect height="10" rx="2" width="16" x="4" y="11"></rect>
-              <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
-            </svg>
-          </div>
-          <p class="join-locked-title">Complete Spend Check first</p>
-          <p class="join-locked-reason">Should I Join? uses your spend and held cards from Spend Check to evaluate a new one against them.</p>
-          <button class="join-locked-cta" id="join-goto-review-btn" type="button">Go to Spend Check</button>
-        </div>
-      `;
     }
 
     // Candidate list sources the same canonical catalog now (fixes
@@ -2116,13 +2008,14 @@
     // state (what you already hold), so it stays its own radio picker
     // rather than merging into the checkbox state.
     function renderJoinPickerHtml() {
-      const radios = catalogFlat().map(p =>
+      const radios = catalogFlat().filter(p => !p.financial).map(p =>
         `<label class="prog-checkbox-label"><input class="join-prog-radio" name="join-programme" type="radio" value="${p.value}"/> ${p.label}</label>`
       ).join("");
 
       return `
         <p class="ask-selector-label">Which programme are you considering?</p>
         <div class="checkbox-grid" id="join-programme-grid">${radios}</div>
+        <p class="wallet-note">Programmes that need a bank account, card or insurance product aren't listed. LoyaltyIQ doesn't advise on those.</p>
         <div class="join-held-section" id="join-held-section"></div>
         <button disabled="" id="join-evaluate-btn" type="button">Evaluate now</button>
         <div aria-live="polite" class="counter" id="join-counter"></div>
@@ -2138,7 +2031,7 @@
       if (!section) return;
       const payload = getProgrammesHeldPayload();
       if (!payload.length) {
-        section.innerHTML = `<p class="ask-selector-label">No held cards selected yet — add them in Spend Check.</p>`;
+        section.innerHTML = `<p class="ask-selector-label">No cards selected yet. Tick the ones you hold under My Cards above.</p>`;
         return;
       }
       const slots = payload.map(p => `<div class="wallet-slot wallet-filled">${p.name}</div>`).join("");
@@ -2168,17 +2061,6 @@
     async function submitJoinEvaluate() {
       const selected = document.querySelector(".join-prog-radio:checked");
       if (!selected) return;
-
-      // Real held LPs only -- "Other" must never satisfy this gate, ticking
-      // it isn't the same as holding a card LIQ can actually price.
-      if (heldState.size === 0) {
-        if ([otherHeld.checked, otherHeld.text.trim()].every(Boolean)) {
-          showError("Other isn't included in your results yet. Tick at least one covered programme to continue.");
-        } else {
-          showError("Select at least one card first, LIQ needs to know what you hold to give you a real answer.");
-        }
-        return;
-      }
 
       const remaining = getRemaining();
       if (remaining <= 0) {
@@ -2251,7 +2133,18 @@
       });
 
       document.getElementById("analyse-btn").addEventListener("click", submitAnalyse);
+
+      openFromHash();
+      window.addEventListener("hashchange", openFromHash);
     });
+
+    // Lets the homepage link straight to a moment: /#spend-check, /#should-i-join
+    function openFromHash() {
+      if (location.hash === "#spend-check") switchTab("review");
+      if (location.hash === "#should-i-join") {
+        document.getElementById("join-title").scrollIntoView({ block: "center" });
+      }
+    }
 
     // bfcache restores (back-button navigation) don't re-fire DOMContentLoaded,
     // so Join's gate would otherwise show whatever was rendered before
